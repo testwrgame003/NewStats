@@ -48,7 +48,22 @@ const STORE_PPM_INTERVAL = 60 * 60 * 1000;
 const MASSIVE_PPM_THRESHOLD = 15.0;
 const MASSIVE_ALERT_COOLDOWN = 2 * 60 * 60 * 1000;
 const HEARTBEAT_TIMEOUT_MS = 30 * 60 * 1000;
-const ZEKROM_HOST_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutos máximo para Zekrom-Host
+const SPECIAL_HOST_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutos máximo para hosts (Zekrom-Host y wR98)
+
+const SPECIAL_HOSTS = [
+  {
+    key: "zekrom",
+    displayLabel: "Zekrom host running",
+    matchNames: ["zekrom-host", "zekromhost", "zekrom host", "xzekrom-host", "xzekromhost", "xzekrom host"],
+    alwaysExcludeFromUsers: true
+  },
+  {
+    key: "wr98",
+    displayLabel: "wR98 host running",
+    matchNames: ["wr98", "wr98-host", "wr98host", "wr98 host"],
+    alwaysExcludeFromUsers: false
+  }
+];
 
 const massivePpmCooldowns = new Map();
 
@@ -254,7 +269,7 @@ async function fetchMessagesByHours(channel, hours) {
 function parseStats(content) {
   const text = String(content || "");
   const timeMatch = text.match(/Time:\s*([^\n\r]+?)\s+Packs:/i);
-  const packsMatch = text.match(/Packs:\s*(\d+)/i);
+  const packsMatch = text.match(/Packs:\s*([\d,]+)/i);
   const avgMatch = text.match(/Avg:\s*([\d.]+)\s*packs?\s*\/?\s*min/i) || text.match(/Avg:\s*([\d.]+)/i);
   const onlineMatch = text.match(/Online:\s*([^\n\r]+)/i);
 
@@ -265,7 +280,7 @@ function parseStats(content) {
 
   return {
     time: timeMatch?.[1]?.trim() || "0m",
-    packs: Number(packsMatch?.[1] || 0),
+    packs: Number((packsMatch?.[1] || "0").replace(/,/g, "")) || 0,
     ppm: Number(avgMatch?.[1] || 0),
     activeNumericInstances
   };
@@ -312,27 +327,35 @@ function extractHeartbeatName(content) {
 }
 
 /**
- * Busca el último heartbeat de "Zekrom-Host".
- * Si tiene más de 15 minutos de antigüedad, se considera OFFLINE (retorna null).
+ * Busca el último heartbeat de los hosts configurados (Zekrom-Host, wR98).
+ * Si el último heartbeat tiene más de 15 minutos de antigüedad, se considera OFFLINE.
  */
-function findZekromHostStats(messages, now) {
-  if (!messages || !Array.isArray(messages)) return null;
+function findSpecialHostsStats(messages, now) {
+  if (!messages || !Array.isArray(messages)) return [];
 
-  for (const msg of messages) {
-    const content = getMessageText(msg);
-    if (!content) continue;
+  const activeHosts = [];
 
-    const rawHbName = extractHeartbeatName(content);
-    const normHbName = normalizeHeartbeatName(rawHbName);
+  for (const hostCfg of SPECIAL_HOSTS) {
+    for (const msg of messages) {
+      const content = getMessageText(msg);
+      if (!content) continue;
 
-    if (normHbName === "zekrom-host" || normHbName === "zekromhost" || normHbName === "zekrom host") {
-      if (now - msg.createdTimestamp > ZEKROM_HOST_TIMEOUT_MS) {
-        return null;
+      const rawHbName = extractHeartbeatName(content);
+      const normHbName = normalizeHeartbeatName(rawHbName);
+
+      if (hostCfg.matchNames.includes(normHbName)) {
+        if (now - msg.createdTimestamp <= SPECIAL_HOST_TIMEOUT_MS) {
+          activeHosts.push({
+            ...hostCfg,
+            stats: parseStats(content)
+          });
+        }
+        break;
       }
-      return parseStats(content);
     }
   }
-  return null;
+
+  return activeHosts;
 }
 
 function namesMatchMultiPC(heartbeatName, registeredName) {
@@ -422,7 +445,7 @@ function buildPowerBar(currentPPM, maxExpectedPPM = 120) {
   return "▰".repeat(filled) + "▱".repeat(length - filled);
 }
 
-function calculateGlobalStats(onlineStats, sharingAccountsCount, sharingProxiesCount, zekromStats = null) {
+function calculateGlobalStats(onlineStats, sharingAccountsCount, sharingProxiesCount, activeSpecialHosts = []) {
   let totalPPM = 0;
   let totalPacks = 0;
 
@@ -431,9 +454,9 @@ function calculateGlobalStats(onlineStats, sharingAccountsCount, sharingProxiesC
     totalPacks += Number(s.packs) || 0;
   }
 
-  if (zekromStats) {
-    totalPPM += Number(zekromStats.ppm) || 0;
-    totalPacks += Number(zekromStats.packs) || 0;
+  for (const host of activeSpecialHosts) {
+    totalPPM += Number(host.stats.ppm) || 0;
+    totalPacks += Number(host.stats.packs) || 0;
   }
 
   const users = onlineStats.length;
@@ -527,7 +550,7 @@ async function checkAndTriggerMassiveRerollAlert(group, channel, highPpmUsers) {
   }
 }
 
-// ================= PANEL GENERATOR (ZEKROM-HOST + 0 PPM/INST = SHARING ACCOUNTS + LEGEND = PROXIES) =================
+// ================= PANEL GENERATOR (HOSTS + 0 PPM/INST = SHARING ACCOUNTS + LEGEND = PROXIES) =================
 
 async function generatePanel(group, panelChannel) {
   const config = GROUP_CONFIG[group];
@@ -546,7 +569,8 @@ async function generatePanel(group, panelChannel) {
   let sharingProxiesCount = 0;
 
   const now = Date.now();
-  const zekromStats = findZekromHostStats(messages, now);
+  const activeSpecialHosts = findSpecialHostsStats(messages, now);
+  const activeSpecialHostKeys = new Set(activeSpecialHosts.map((h) => h.key));
   const lastStopData = await getStopPpmData();
 
   for (const [discordId, rawUser] of Object.entries(users)) {
@@ -556,12 +580,16 @@ async function generatePanel(group, panelChannel) {
 
     if (!isOnline) continue;
 
-    // Excluir si el usuario tiene Zekrom-Host como nombre (se muestra arriba con su regla de 15m)
-    const isZekromUser = getUserNameCandidates(rawUser).some((c) => {
-      const n = normalizeHeartbeatName(c);
-      return n === "zekrom-host" || n === "zekromhost" || n === "zekrom host";
-    });
-    if (isZekromUser) continue;
+    // Excluir hosts especiales para evitar duplicados o doble conteo
+    const matchedSpecialHost = SPECIAL_HOSTS.find((hostCfg) =>
+      getUserNameCandidates(rawUser).some((c) => hostCfg.matchNames.includes(normalizeHeartbeatName(c)))
+    );
+    if (
+      matchedSpecialHost &&
+      (matchedSpecialHost.alwaysExcludeFromUsers || activeSpecialHostKeys.has(matchedSpecialHost.key))
+    ) {
+      continue;
+    }
 
     // 1. Verificar rol Legend -> SIEMPRE Sharing Proxies
     const member =
@@ -632,8 +660,10 @@ async function generatePanel(group, panelChannel) {
 
   const onlineLines = [];
 
-  if (zekromStats) {
-    onlineLines.push(`⚡ **Zekrom host running** • \`${zekromStats.ppm.toFixed(2)} PPM\``);
+  for (const host of activeSpecialHosts) {
+    onlineLines.push(
+      `⚡ **${host.displayLabel}** • \`${host.stats.ppm.toFixed(2)} PPM\` • 🀄 \`${host.stats.packs.toLocaleString()} Packs\``
+    );
   }
 
   for (const u of processedOnlineUsers) {
@@ -662,7 +692,7 @@ async function generatePanel(group, panelChannel) {
     );
   }
 
-  const global = calculateGlobalStats(onlineStats, sharingAccountsCount, sharingProxiesCount, zekromStats);
+  const global = calculateGlobalStats(onlineStats, sharingAccountsCount, sharingProxiesCount, activeSpecialHosts);
   const gp = formatGPStats(await getLiveStats(group));
   const cachedAvgPPM = await refreshAveragePPM(group);
   const powerBar = buildPowerBar(global.rawTotalPPM, 120);
